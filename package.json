@@ -1,0 +1,29 @@
+{
+  "name": "accountable",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Accountable – contabilitate pentru Gewerbetreibender (Fahrzeugüberführung), cu Claude ca asistent AI.",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:offline": "node build.mjs --offline",
+    "start": "node server/server.mjs",
+    "dev": "node build.mjs && node server/server.mjs",
+    "android:init": "node build.mjs --offline && npx cap add android && npx cap sync android",
+    "android:sync": "node build.mjs --offline && npx cap sync android",
+    "android:open": "npx cap open android"
+  },
+  "dependencies": {
+    "framer-motion": "11.15.0",
+    "lucide-react": "0.468.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "esbuild": "^0.25.0"
+  },
+  "engines": { "node": ">=18" }
+}

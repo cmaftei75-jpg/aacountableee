@@ -1,0 +1,115 @@
+export const schema = `
+CREATE TABLE IF NOT EXISTS backup_vaults (
+  vault_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  manifest_key TEXT,
+  manifest_chunks INTEGER NOT NULL DEFAULT 0,
+  content_hash TEXT,
+  file_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backup_chunks (
+  vault_id TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  user_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  byte_size INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (vault_id, item_key, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS backup_chunks_lookup ON backup_chunks (vault_id, item_key, chunk_index);
+CREATE INDEX IF NOT EXISTS backup_chunks_user ON backup_chunks (user_id);
+CREATE TABLE IF NOT EXISTS backup_writers (
+  vault_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  last_write_at TEXT NOT NULL,
+  PRIMARY KEY (vault_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS backup_writers_user ON backup_writers (user_id);
+`;
+
+const json = (data, status=200) => Response.json(data, {status});
+const normalizeCode = value => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) ? value.toLowerCase() : null;
+const sha256 = async value => {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+};
+const itemValid = value => /^(?:m-[a-f0-9]{32}|[fp]-[a-f0-9-]{36}-[a-f0-9]{16})$/i.test(value || '');
+const fail = (message, status=400) => json({error: message}, status);
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/backup/')) return new Response('Not found', {status:404});
+    const userId = request.headers.get('x-websim-user-id');
+    const code = normalizeCode(request.headers.get('x-backup-code') || url.searchParams.get('code') || (request.method === 'POST' ? (await request.clone().json().catch(()=>({}))).code : ''));
+    if (!code) return fail('Enter a valid 64-character sync code.', 400);
+    const vaultId = await sha256(code);
+    const findVault = () => env.DB.prepare('SELECT vault_id,user_id,revision,manifest_key,manifest_chunks,content_hash,file_count,updated_at FROM backup_vaults WHERE vault_id = ?').bind(vaultId).first();
+
+    if (url.pathname === '/api/backup/vault' && request.method === 'POST') {
+      if (!userId) return fail('Sign in to create and sync a backup.', 401);
+      const existing = await findVault();
+      if (existing) {
+        if (existing.user_id !== userId) return fail('This code belongs to another Websim account.', 403);
+        return json({ok:true, owner:true, revision:existing.revision, manifestKey:existing.manifest_key, manifestChunks:existing.manifest_chunks, contentHash:existing.content_hash, fileCount:existing.file_count, updatedAt:existing.updated_at});
+      }
+      const now = new Date().toISOString();
+      await env.DB.prepare('INSERT INTO backup_vaults (vault_id,user_id,revision,manifest_chunks,file_count,updated_at) VALUES (?,?,0,0,0,?)').bind(vaultId,userId,now).run();
+      return json({ok:true,owner:true,revision:0,manifestKey:null,manifestChunks:0,contentHash:null,fileCount:0,updatedAt:now});
+    }
+
+    if (url.pathname === '/api/backup/vault' && request.method === 'GET') {
+      const vault = await findVault();
+      if (!vault) return fail('No backup exists for this code.', 404);
+      return json({ok:true,owner:!!userId,creator:!!userId && userId===vault.user_id,revision:vault.revision,manifestKey:vault.manifest_key,manifestChunks:vault.manifest_chunks,contentHash:vault.content_hash,fileCount:vault.file_count,updatedAt:vault.updated_at});
+    }
+
+    const vault = await findVault();
+    if (!vault) return fail('No backup exists for this code.', 404);
+
+    if (url.pathname === '/api/backup/chunk' && request.method === 'PUT') {
+      if (!userId) return fail('Sign in to sync this backup.', 401);
+      const item = url.searchParams.get('item') || '';
+      const index = Number(url.searchParams.get('index'));
+      if (!itemValid(item) || !Number.isInteger(index) || index<0 || index>20000) return fail('Invalid backup chunk address.');
+      const bytes = await request.arrayBuffer();
+      if (!bytes.byteLength || bytes.byteLength>1100000) return fail('Backup chunks must be between 1 byte and 1.1 MB.');
+      const blob = await env.BLOB.put('accountable-encrypted-'+crypto.randomUUID()+'.bin',bytes,{contentType:'application/octet-stream'});
+      await env.DB.prepare('INSERT INTO backup_chunks (vault_id,item_key,chunk_index,user_id,url,byte_size,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(vault_id,item_key,chunk_index) DO UPDATE SET user_id=excluded.user_id,url=excluded.url,byte_size=excluded.byte_size,created_at=excluded.created_at').bind(vaultId,item,index,userId,blob.url,bytes.byteLength,new Date().toISOString()).run();
+      return json({ok:true,bytes:bytes.byteLength});
+    }
+
+    if (url.pathname === '/api/backup/chunk' && request.method === 'GET') {
+      const item = url.searchParams.get('item') || '';
+      const index = Number(url.searchParams.get('index'));
+      if (!itemValid(item) || !Number.isInteger(index) || index<0 || index>20000) return fail('Invalid backup chunk address.');
+      const row = await env.DB.prepare('SELECT url FROM backup_chunks WHERE vault_id=? AND item_key=? AND chunk_index=?').bind(vaultId,item,index).first();
+      if (!row) return fail('Backup chunk not found.',404);
+      const response = await fetch(row.url);
+      if (!response.ok) return fail('Encrypted file storage is temporarily unavailable.',502);
+      return new Response(await response.arrayBuffer(),{headers:{'content-type':'application/octet-stream','cache-control':'no-store'}});
+    }
+
+    if (url.pathname === '/api/backup/commit' && request.method === 'POST') {
+      if (!userId) return fail('Sign in to sync this backup.', 401);
+      const body = await request.json().catch(()=>null);
+      if (!body || !itemValid(body.manifestKey) || !body.manifestKey.startsWith('m-') || !Number.isInteger(body.manifestChunks) || body.manifestChunks<1 || body.manifestChunks>20000 || !Number.isInteger(body.expectedRevision) || !/^[a-f0-9]{64}$/i.test(body.contentHash||'') || !Number.isInteger(body.fileCount) || body.fileCount<0 || body.fileCount>100000) return fail('Invalid backup manifest commit.');
+      if (body.expectedRevision !== vault.revision) return json({error:'The cloud backup changed on another device. Load the latest version before syncing.',conflict:true,revision:vault.revision,contentHash:vault.content_hash},409);
+      const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM backup_chunks WHERE vault_id=? AND item_key=?').bind(vaultId,body.manifestKey).first();
+      if (Number(row?.n||0) !== body.manifestChunks) return fail('The manifest is incomplete; the previous cloud backup remains active.',409);
+      const now = new Date().toISOString();
+      const nextRevision = vault.revision+1;
+      const update = await env.DB.prepare('UPDATE backup_vaults SET revision=?,manifest_key=?,manifest_chunks=?,content_hash=?,file_count=?,updated_at=? WHERE vault_id=? AND revision=?').bind(nextRevision,body.manifestKey,body.manifestChunks,body.contentHash.toLowerCase(),body.fileCount,now,vaultId,vault.revision).run();
+      if (!update.meta?.changes) return json({error:'A different device committed first. Load the latest cloud backup.',conflict:true},409);
+      await env.DB.prepare('INSERT INTO backup_writers (vault_id,user_id,last_write_at) VALUES (?,?,?) ON CONFLICT(vault_id,user_id) DO UPDATE SET last_write_at=excluded.last_write_at').bind(vaultId,userId,now).run();
+      const updated = await findVault();
+      if (!updated || updated.revision !== nextRevision) return fail('A different device committed first. Load the latest cloud backup.',409);
+      return json({ok:true,revision:nextRevision,contentHash:updated.content_hash,fileCount:updated.file_count,updatedAt:now});
+    }
+
+    return new Response('Not found',{status:404});
+  }
+};
